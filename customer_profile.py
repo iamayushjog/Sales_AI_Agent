@@ -148,6 +148,10 @@ def get_missing_fields(session: dict) -> list:
         for field, label in field_labels.items():
             if not session.get(field):
                 missing.append(label)
+
+        # Ask for email to send booking confirmation
+        if not session.get("email"):
+            missing.append("Email Address (to receive booking confirmation)")
                 
     elif pkg_type == "astrology":
         # Astrology Flow
@@ -158,6 +162,10 @@ def get_missing_fields(session: dict) -> list:
         for field, label in field_labels.items():
             if not session.get(field):
                 missing.append(label)
+
+        # Ask for email to send booking confirmation
+        if not session.get("email"):
+            missing.append("Email Address (to receive booking confirmation)")
                 
     elif pkg_type == "prasadam":
         # Prasadam Flow
@@ -169,6 +177,10 @@ def get_missing_fields(session: dict) -> list:
         for field, label in field_labels.items():
             if not session.get(field):
                 missing.append(label)
+
+        # Ask for email to send booking confirmation
+        if not session.get("email"):
+            missing.append("Email Address (to receive booking confirmation)")
                 
     elif pkg_type == "chadhava":
         # Chadhava Flow
@@ -180,6 +192,10 @@ def get_missing_fields(session: dict) -> list:
         for field, label in field_labels.items():
             if not session.get(field):
                 missing.append(label)
+
+        # Ask for email to send booking confirmation
+        if not session.get("email"):
+            missing.append("Email Address (to receive booking confirmation)")
                 
     else:
         # Default (Darshan / Yatra Booking Flow)
@@ -192,6 +208,10 @@ def get_missing_fields(session: dict) -> list:
         for field, label in field_labels.items():
             if not session.get(field):
                 missing.append(label)
+
+        # Ask for email to send booking confirmation
+        if not session.get("email"):
+            missing.append("Email Address (to receive booking confirmation)")
                 
     return missing
 
@@ -265,6 +285,7 @@ def upsert_customer_profile(user_id: str, session: dict):
             # Customer identity
             "customer_name":          clean_val(session.get("customer_name")),
             "phone":                  clean_val(session.get("phone")),
+            "email":                  clean_val(session.get("email")),
 
             # Trip details
             "temple":                 clean_val(session.get("temple")),
@@ -302,7 +323,7 @@ def upsert_customer_profile(user_id: str, session: dict):
         )}
 
         # Always keep these (they are identity fields), mapping placeholders to None to clean DB
-        for identity_field in ("customer_name", "phone", "temple", "travel_date",
+        for identity_field in ("customer_name", "phone", "email", "temple", "travel_date",
                                 "total_travellers", "departure_city", "budget"):
             val = clean_val(session.get(identity_field))
             payload_clean[identity_field] = val

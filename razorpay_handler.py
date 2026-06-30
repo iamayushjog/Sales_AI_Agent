@@ -23,6 +23,7 @@ from datetime import datetime
 from pymongo import MongoClient
 
 from config import MONGO_URI, RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET
+from notification_service import send_notifications_async
 
 
 # --------------------------------------------------
@@ -201,6 +202,119 @@ def _get_pricing(temple: str, people: int, package_type: str) -> int:
 
 
 # --------------------------------------------------
+# NOTIFICATION TRIGGER HELPERS
+# --------------------------------------------------
+
+def _trigger_payment_link_notification(user_id: str, booking: dict, booking_id: str, amount: int, payment_link: str):
+    """Constructs and triggers asynchronous notification with booking summary and payment link."""
+    email = booking.get("email")
+    phone = booking.get("phone")
+    
+    if not email and not phone:
+        print("[razorpay_handler] Skip notification: neither email nor phone provided.")
+        return
+        
+    temple = booking.get("temple") or "Temple Service"
+    date = booking.get("date") or "Not specified"
+    people = booking.get("people") or 1
+    adults = booking.get("adults_count")
+    seniors = booking.get("senior_count")
+    
+    travellers_str = f"{people} people"
+    if adults or seniors:
+        parts = []
+        if adults:
+            parts.append(f"{adults} adults")
+        if seniors:
+            parts.append(f"{seniors} senior citizens")
+        if parts:
+            travellers_str = f"{people} people ({', '.join(parts)})"
+            
+    message_body = f"""Great! I've generated your payment link for the booking.
+
+1. BOOKING SUMMARY (brief):
+- Temple/Service : {temple}
+- Travel Date : {date}
+- Travellers : {travellers_str}
+- Booking ID : {booking_id}
+- Amount : ₹{amount:,}
+
+2. PAYMENT LINK (present prominently):
+👉 Click here to pay securely: {payment_link}
+
+3. REASSURANCE:
+- "Your booking will be confirmed automatically as soon as payment is received."
+- "You will receive a WhatsApp confirmation with your coordinator's details after payment."
+- "Payment is 100% secure — processed by Razorpay."
+
+If you have any further questions or need assistance with the payment, please feel free to reach out to me.
+"""
+    
+    subject = f"Secure Payment Link - Booking {booking_id}"
+    
+    print(f"[razorpay_handler] Triggering async notifications to email={email}, phone={phone} for Booking {booking_id}...")
+    send_notifications_async(
+        email=email,
+        phone=phone,
+        subject=subject,
+        message=message_body
+    )
+
+
+def _trigger_payment_confirmation_notification(doc: dict):
+    """Constructs and triggers payment confirmation notification."""
+    email = doc.get("email") or doc.get("customer_email")
+    phone = doc.get("phone")
+    booking_id = doc.get("booking_id")
+    amount = doc.get("amount")
+    temple = doc.get("temple") or "Temple Service"
+    date = doc.get("date") or "Not specified"
+    
+    if not email and not phone:
+        # Fallback to load booking session to find email/phone if missing from payment doc
+        try:
+            from session_store import load_session
+            sess = load_session(doc.get("user_id"))
+            if sess:
+                email = email or sess.get("email")
+                phone = phone or sess.get("phone")
+        except Exception as e:
+            print(f"[razorpay_handler] Fallback session load failed: {e}")
+            
+    if not email and not phone:
+        print(f"[razorpay_handler] Skip confirmation: neither email nor phone found for Booking {booking_id}.")
+        return
+
+    message_body = f"""🎉 Booking Confirmed!
+
+Your payment has been successfully received.
+
+1. BOOKING SUMMARY (brief):
+- Temple/Service : {temple}
+- Travel Date : {date}
+- Booking ID : {booking_id}
+- Amount Paid : ₹{amount:,}
+- Status : Confirmed ✅
+
+2. WHAT'S NEXT:
+- You will receive a WhatsApp message with your coordinator's contact details shortly.
+- If you have any further questions, feel free to reply to this message.
+
+Thank you for choosing Naman Darshan! 🙏
+"""
+
+    subject = f"Booking Confirmed! - Booking ID {booking_id}"
+    
+    print(f"[razorpay_handler] Triggering confirmation notifications to email={email}, phone={phone} for Booking {booking_id}...")
+    send_notifications_async(
+        email=email,
+        phone=phone,
+        subject=subject,
+        message=message_body
+    )
+
+
+# --------------------------------------------------
 # CORE API: Create Payment Link
 # --------------------------------------------------
 
@@ -248,6 +362,15 @@ def create_payment_link(user_id: str, booking: dict, amount: int = None) -> dict
             payment_link=short_url,
         )
         
+        # Trigger notifications
+        _trigger_payment_link_notification(
+            user_id=user_id,
+            booking=booking,
+            booking_id=booking_id,
+            amount=amount,
+            payment_link=short_url,
+        )
+        
         print(f"[razorpay_handler] [MOCK MODE] Payment link created: booking_id={booking_id}, link={short_url}")
         return {
             "success": True,
@@ -259,6 +382,7 @@ def create_payment_link(user_id: str, booking: dict, amount: int = None) -> dict
         }
     customer_name = booking.get("customer_name") or "Devotee"
     phone = booking.get("phone") or ""
+    customer_email = booking.get("email") or ""
     temple = booking.get("temple") or "Naman Darshan Booking"
     date = booking.get("date") or ""
     people = booking.get("people") or 1
@@ -271,18 +395,23 @@ def create_payment_link(user_id: str, booking: dict, amount: int = None) -> dict
         description += f" | {people} traveller(s)"
 
     # Build Razorpay Payment Link payload
+    customer_data = {
+        "name": customer_name,
+    }
+    if phone:
+        customer_data["contact"] = f"+91{phone}" if len(phone) == 10 else phone
+    if customer_email:
+        customer_data["email"] = customer_email
+
     payload = {
         "amount": amount * 100,           # Razorpay uses paise (1 INR = 100 paise)
         "currency": "INR",
         "accept_partial": False,
         "description": description,
-        "customer": {
-            "name": customer_name,
-            "contact": f"+91{phone}" if phone and len(phone) == 10 else phone,
-        },
+        "customer": customer_data,
         "notify": {
             "sms": bool(phone),
-            "email": False,
+            "email": bool(customer_email),
         },
         "reminder_enable": True,
         "notes": {
@@ -318,6 +447,15 @@ def create_payment_link(user_id: str, booking: dict, amount: int = None) -> dict
             booking=booking,
             amount=amount,
             payment_link_id=payment_link_id,
+            payment_link=short_url,
+        )
+
+        # Trigger notifications
+        _trigger_payment_link_notification(
+            user_id=user_id,
+            booking=booking,
+            booking_id=booking_id,
+            amount=amount,
             payment_link=short_url,
         )
 
@@ -405,11 +543,14 @@ def get_payment_status(user_id: str, booking_id: str = None, query: str = None) 
                 live_status = _status_map.get(rzp_status)
                 # If live status is newer, update MongoDB
                 if live_status and live_status != doc.get("payment_status"):
+                    was_pending = doc.get("payment_status") != "paid"
                     _payments_col.update_one(
                         {"_id": doc["_id"]},
                         {"$set": {"payment_status": live_status, "updated_at": datetime.utcnow()}}
                     )
                     doc["payment_status"] = live_status
+                    if live_status == "paid" and was_pending:
+                        _trigger_payment_confirmation_notification(doc)
             except Exception as e:
                 print(f"[razorpay_handler] Live status fetch error: {e}")
 
@@ -432,6 +573,7 @@ def get_payment_status(user_id: str, booking_id: str = None, query: str = None) 
                         )
                         doc["payment_status"] = "paid"
                         doc["booking_status"] = "confirmed"
+                        _trigger_payment_confirmation_notification(doc)
 
         return {
             "found": True,
@@ -487,6 +629,7 @@ def update_payment_status(
 
         user_id = doc.get("user_id")
         booking_id = doc.get("booking_id")
+        already_paid = doc.get("payment_status") == "paid"
 
         # Update payments collection
         _payments_col.update_one(
@@ -503,6 +646,9 @@ def update_payment_status(
             }
         )
         print(f"[razorpay_handler] Payment confirmed: booking_id={booking_id}, payment_id={razorpay_payment_id}")
+
+        if not already_paid:
+            _trigger_payment_confirmation_notification(doc)
 
         # Sync to conversation_sessions (booking_flow session)
         try:

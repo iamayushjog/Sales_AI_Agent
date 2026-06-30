@@ -29,7 +29,7 @@ def retrieve_docs(query):
 
         query,
 
-        k=3,
+        k=2,
 
         fetch_k=10
     )

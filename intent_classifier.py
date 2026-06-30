@@ -17,7 +17,16 @@ _classifier_llm = ChatGroq(
     temperature=0.0,
     max_tokens=20,
     api_key=GROQ_API_KEY,
-    max_retries=5
+    max_retries=2
+)
+
+# Fallback classifier: separate rate-limit bucket on Groq free tier
+_classifier_fallback = ChatGroq(
+    model="gemma2-9b-it",
+    temperature=0.0,
+    max_tokens=20,
+    api_key=GROQ_API_KEY,
+    max_retries=2
 )
 
 _INTENT_PROMPT = """You are a message classifier for a temple assisted darshan booking chatbot.
@@ -91,6 +100,9 @@ _VALID_PRIMARY_INTENTS = {
 }
 
 
+_STICKY_FALLBACK = False
+
+
 def classify_intent(message: str, current_state: str = "GREETING") -> dict:
     """
     Classifies a user message into a primary intent category.
@@ -103,13 +115,28 @@ def classify_intent(message: str, current_state: str = "GREETING") -> dict:
     The sub_intent is always set from the keyword classifier for backward compatibility
     with existing prompt_builder.get_sales_instruction() routing.
     """
+    global _STICKY_FALLBACK
+
     # Always compute sub_intent via keyword classifier (fast, no API call)
     sub_intent = keyword_classify(message)
 
     # Attempt LLM-based primary classification
     try:
         prompt = _INTENT_PROMPT.format(state=current_state, message=message)
-        result = _classifier_llm.invoke(prompt)
+        try:
+            if _STICKY_FALLBACK:
+                result = _classifier_fallback.invoke(prompt)
+            else:
+                result = _classifier_llm.invoke(prompt)
+        except Exception as _e:
+            if "429" in str(_e) or "rate limit" in str(_e).lower():
+                _STICKY_FALLBACK = True
+                import time as _t
+                print(f"[intent_classifier] Primary 429 — switching to sticky fallback model")
+                _t.sleep(1)
+                result = _classifier_fallback.invoke(prompt)
+            else:
+                raise
 
         # Guard: empty response from Groq
         content = (result.content or "").strip()

@@ -46,13 +46,12 @@ import os
 _MAX_PROMPT_TOKENS = 5200
 
 def _rough_token_count(text: str) -> int:
-    """Conservative token estimate: ~3 characters per token.
+    """Conservative token estimate: ~4 characters per token.
 
-    This is a deliberate under-count so we trim *before* Groq rejects the
-    request, not after. Accuracy is not critical — we just need a cheap
-    pre-flight check.
+    This is a deliberate pre-flight check to trim history turns *before*
+    Groq rejects the request.
     """
-    return max(1, len(text) // 3)
+    return max(1, len(text) // 4)
 # ──────────────────────────────────────────────────────────────────────────
 
 _PLACEHOLDERS = {
@@ -88,7 +87,7 @@ import razorpay_handler
 
 
 # --------------------------------------------------
-# LLM INIT — main response model
+# LLM INIT — main response model + fallback
 # --------------------------------------------------
 
 llm = ChatGroq(
@@ -96,8 +95,22 @@ llm = ChatGroq(
     temperature=0.7,
     max_tokens=800,
     api_key=GROQ_API_KEY,
-    max_retries=5
+    max_retries=2
 )
+
+# Fallback model used when the primary model hits a 429 rate-limit.
+# gemma2-9b-it has a separate rate-limit bucket on Groq free tier.
+_llm_fallback = ChatGroq(
+    model="gemma2-9b-it",
+    temperature=0.7,
+    max_tokens=800,
+    api_key=GROQ_API_KEY,
+    max_retries=2
+)
+
+# Sticky fallback flag set to True when a 429 rate limit is encountered,
+# causing all subsequent LLM requests to bypass the primary model.
+_STICKY_FALLBACK = False
 
 
 # --------------------------------------------------
@@ -156,8 +169,14 @@ def detect_package_type_from_text(text: str) -> str:
         return "prasadam"
         
     # 5. Yatra
-    yatra_kws = ["yatra", "tour", "package", "char dham", "do dham", "pilgrimage"]
+    # Exclude pure itinerary planning requests — "make an itinerary" does NOT mean the user
+    # wants a yatra package; they may simply be asking for a darshan plan.
+    yatra_kws = ["yatra", "char dham", "do dham", "pilgrimage"]
     if any(kw in text_low for kw in yatra_kws):
+        return "yatra"
+    # "tour" and "package" only count if not combined with temple/darshan context
+    if any(kw in text_low for kw in ["yatra tour", "pilgrimage package", "complete tour", "group tour",
+                                       "travel package", "full trip"]):
         return "yatra"
         
     # 6. Darshan
@@ -195,6 +214,7 @@ People: {people}
 Elderly: {elderly}
 Name: {customer_name}
 Phone: {phone}
+Email: {email}
 Budget: {budget}
 Puja: {puja}
 Package Type: {package_type}
@@ -246,6 +266,7 @@ JSON Schema:
   "elderly": boolean or null,        // True if elderly/senior citizens/children are in the group
   "customer_name": string or null,   // Devotee's name
   "phone": string or null,           // WhatsApp phone number (10 digits)
+  "email": string or null,           // Customer's email address
   "budget": string or null,          // Budget
   "puja": string or null,            // Specific Puja name
   "package_type": string or null,    // One of: "darshan", "yatra", "prasadam", "puja", "chadhava", "astrology"
@@ -369,6 +390,14 @@ def _extract_and_hydrate(user_id: str, text: str, history: list = None) -> dict:
             update_booking(user_id, "phone", phone)
             extracted["phone"] = phone
 
+    # ---- 1b. EMAIL ADDRESS ----
+    if not booking.get("email"):
+        email_match = re.search(r"\b([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})\b", text)
+        if email_match:
+            email_val = email_match.group(1).strip()
+            update_booking(user_id, "email", email_val)
+            extracted["email"] = email_val
+
     # ---- 2. CUSTOMER NAME ----
     if not booking.get("customer_name"):
         name_patterns = [
@@ -389,8 +418,8 @@ def _extract_and_hydrate(user_id: str, text: str, history: list = None) -> dict:
     if not booking.get("date"):
         date_patterns = [
             r"\b(\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)\b",                       # 15/06, 15-06-2026
-            r"\b(\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*(?:\s+\d{4})?)\b",  # 15 June 2026
-            r"\b((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d{1,2}(?:\s+\d{4})?)\b",  # June 15
+            r"\b(\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*(?:\s+\d{4})?)\b",  # 30th June 2026 / 15 June 2026
+            r"\b((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d{1,2}(?:st|nd|rd|th)?(?:\s+\d{4})?)\b",  # June 15th 2026
             r"\b(next\s+(?:month|week|weekend|saturday|sunday|monday))\b",       # next month
             r"\b(this\s+(?:month|week|weekend|saturday|sunday))\b",              # this weekend
         ]
@@ -512,7 +541,38 @@ def _extract_and_hydrate(user_id: str, text: str, history: list = None) -> dict:
     # from hijacking empty temple slots as false positives. Temple verification
     # is now handled strictly in the LLM extraction updates loop below.
 
+    # ---- 9b. MULTI-TEMPLE SHORTHAND DETECTION ----
+    # Patterns like "both Jyotirlings in MP" name multiple temples without using
+    # any single canonical temple keyword. We handle them here with regex so that
+    # the temple is saved even when the user does not spell out the full name.
+    if not booking.get("temple"):
+        _multi_temple_patterns = [
+            # Both MP Jyotirlingas
+            (r"both\s+(?:jyotirlinga|jyotirling|jyotirlinga?s?|jyotirlings?).{0,30}(?:mp|madhya\s*pradesh)",
+             "Mahakaleshwar", "Ujjain, Madhya Pradesh, India"),
+            (r"(?:mp|madhya\s*pradesh).{0,30}both\s+(?:jyotirlinga|jyotirling|jyotirlinga?s?|jyotirlings?)",
+             "Mahakaleshwar", "Ujjain, Madhya Pradesh, India"),
+            # Two Jyotirlingas in MP (alt phrasing)
+            (r"(?:two|2)\s+(?:jyotirlinga|jyotirling|jyotirlinga?s?|jyotirlings?).{0,30}(?:mp|madhya\s*pradesh)",
+             "Mahakaleshwar", "Ujjain, Madhya Pradesh, India"),
+            (r"mahakaleshwar\s+(?:and|&|,)\s*omkareshwar|omkareshwar\s+(?:and|&|,)\s*mahakaleshwar",
+             "Mahakaleshwar", "Ujjain, Madhya Pradesh, India"),
+        ]
+        for pattern, primary_temple, primary_loc in _multi_temple_patterns:
+            if re.search(pattern, text_low):
+                update_booking(user_id, "temple", primary_temple)
+                update_booking(user_id, "temple_location", primary_loc)
+                # Store the secondary temple as a note in special_requirements if not already set
+                if not booking.get("special_requirements"):
+                    update_booking(user_id, "special_requirements", "Multi-temple: Mahakaleshwar + Omkareshwar")
+                extracted["temple"] = primary_temple
+                print(f"[extract] Multi-temple shorthand detected: {primary_temple} + Omkareshwar")
+                break
+
     # ---- 10. LLM EXTRACTION PASS ----
+    # Small sleep to avoid back-to-back API calls from classifier + extractor
+    # hitting the rate limit simultaneously.
+    time.sleep(0.3)
     try:
         from langchain_groq import ChatGroq
         from config import GROQ_API_KEY
@@ -522,7 +582,14 @@ def _extract_and_hydrate(user_id: str, text: str, history: list = None) -> dict:
             temperature=0.0,
             max_tokens=200,
             api_key=GROQ_API_KEY,
-            max_retries=5
+            max_retries=2
+        )
+        _extractor_fallback = ChatGroq(
+            model="gemma2-9b-it",
+            temperature=0.0,
+            max_tokens=200,
+            api_key=GROQ_API_KEY,
+            max_retries=2
         )
 
         hist_str = ""
@@ -540,6 +607,7 @@ def _extract_and_hydrate(user_id: str, text: str, history: list = None) -> dict:
             elderly="Yes" if booking.get("elderly") else "No",
             customer_name=booking.get("customer_name") or "Not specified",
             phone=booking.get("phone") or "Not specified",
+            email=booking.get("email") or "Not specified",
             budget=booking.get("budget") or "Not specified",
             puja=booking.get("puja") or "Not specified",
             package_type=booking.get("package_type") or "Not specified",
@@ -557,7 +625,20 @@ def _extract_and_hydrate(user_id: str, text: str, history: list = None) -> dict:
             query=text
         )
 
-        res = extractor_llm.invoke(prompt_str)
+        global _STICKY_FALLBACK
+        try:
+            if _STICKY_FALLBACK:
+                res = _extractor_fallback.invoke(prompt_str)
+            else:
+                res = extractor_llm.invoke(prompt_str)
+        except Exception as _e429:
+            if "429" in str(_e429) or "rate limit" in str(_e429).lower():
+                _STICKY_FALLBACK = True
+                print(f"[extract] Primary extractor 429 — switching to sticky fallback model")
+                time.sleep(1)
+                res = _extractor_fallback.invoke(prompt_str)
+            else:
+                raise
         content = (res.content or "").strip()
 
         if content.startswith("```"):
@@ -615,15 +696,27 @@ def _extract_and_hydrate(user_id: str, text: str, history: list = None) -> dict:
                     elif k == "temple":
                         temple_entry = detect_temple(v)
                         if temple_entry:
-                            # Validate that the temple was actually mentioned in the user's message
-                            # to prevent LLM extraction hallucinations from general queries.
-                            if _is_temple_name_mentioned(temple_entry["name"], text):
+                            # Validate that the temple was mentioned in the current message OR
+                            # any earlier history turn. This prevents hallucinations on generic
+                            # queries while still preserving temples named in previous messages.
+                            _hist_turns_text = " ".join(
+                                t.get("user", "") + " " + t.get("assistant", "")
+                                for t in (history or [])
+                            )
+                            _temple_in_current = _is_temple_name_mentioned(temple_entry["name"], text)
+                            _temple_in_history  = _is_temple_name_mentioned(temple_entry["name"], _hist_turns_text)
+                            if _temple_in_current or _temple_in_history:
                                 v = temple_entry["name"]
                                 update_booking(user_id, "temple_location", temple_entry.get("location", ""))
                             else:
-                                print(f"[extract] Rejected hallucinated temple '{temple_entry['name']}' not mentioned in query '{text}'")
+                                print(f"[extract] Rejected hallucinated temple '{temple_entry['name']}' not in query or history")
                                 continue
                         else:
+                            continue
+                    elif k == "puja":
+                        val_low = str(v).lower()
+                        if any(w in val_low for w in ["darshan", "yatra", "pass", "entry", "ticket", "hotel", "stay", "package"]):
+                            print(f"[extract] Ignored invalid puja name (looks like darshan/yatra): '{v}'")
                             continue
 
                     if booking.get(k) != v:
@@ -1318,6 +1411,26 @@ def _hydrate_from_customer_profile(user_id: str, booking: dict):
 
 
 # --------------------------------------------------
+# HELPERS
+# --------------------------------------------------
+
+def _should_skip_rag(query: str) -> bool:
+    """Returns True if the query is a simple input that doesn't need RAG context."""
+    query_clean = query.strip().lower()
+    # 1. Skip if query is just digits (phone number)
+    if query_clean.isdigit():
+        return True
+    # 2. Skip if query contains a 10-digit number (e.g. "Raghav, 7325600921")
+    if re.search(r'\b\d{10}\b', query_clean):
+        return True
+    # 3. Skip if query is very short and doesn't look like a question (e.g. "Raghav" or "Yes")
+    words = query_clean.split()
+    if len(words) <= 2 and not any(w in query_clean for w in ["what", "how", "why", "when", "where", "who", "which", "is", "are", "can"]):
+        return True
+    return False
+
+
+# --------------------------------------------------
 # MAIN RESPONSE GENERATOR — Unified RAG QA Architecture
 # --------------------------------------------------
 
@@ -1447,7 +1560,7 @@ def generate_response(query: str, history: list, user_id: str) -> str:
     }
     
     context = ""
-    if intent not in _NO_RAG_INTENTS:
+    if intent not in _NO_RAG_INTENTS and not _should_skip_rag(query_stripped):
         try:
             from retriever import retrieve_docs
             context = retrieve_docs(query_stripped)
@@ -1581,7 +1694,7 @@ def generate_response(query: str, history: list, user_id: str) -> str:
                 intent=intent,
                 max_history_turns=_hist_turns,
             )
-            _est_tokens = _rough_token_count(prompt)
+            _est_tokens = len(prompt) // 4
             print(f"[rag_pipeline] 413 guard: history trimmed to {_hist_turns} turn(s) (~{_est_tokens} tokens)")
         if _hist_turns == 0 and _est_tokens > _MAX_PROMPT_TOKENS:
             # Edge case: even with zero history the prompt is huge (very large RAG context).
@@ -1591,13 +1704,16 @@ def generate_response(query: str, history: list, user_id: str) -> str:
     # ─────────────────────────────────────────────────────────────────────
 
 
-    max_retries  = 5
-    backoff_secs = 5
+    global _STICKY_FALLBACK
+    max_retries  = 4
+    backoff_secs = 3
     response_text = ""
+    _use_fallback = _STICKY_FALLBACK  # start with fallback if sticky flag is set
 
     for attempt in range(max_retries):
         try:
-            response = llm.invoke(prompt)
+            active_llm = _llm_fallback if _use_fallback else llm
+            response = active_llm.invoke(prompt)
             response_text = response.content.strip()
 
             # Handle social proof tracking
@@ -1609,11 +1725,21 @@ def generate_response(query: str, history: list, user_id: str) -> str:
             break
         except Exception as e:
             err_str = str(e)
-            print(f"[rag_pipeline] LLM invoke failed on attempt {attempt}: {err_str}")
+            print(f"[rag_pipeline] LLM invoke failed on attempt {attempt} (fallback={_use_fallback}): {err_str}")
             if "429" in err_str or "rate limit" in err_str.lower():
+                _STICKY_FALLBACK = True
+                if not _use_fallback:
+                    # First 429: immediately switch to the fallback model bucket
+                    print(f"[rag_pipeline] 429 on primary model — switching to fallback model")
+                    _use_fallback = True
+                    time.sleep(1)
+                    continue
+                # Both models are rate-limited: back off and retry
                 if attempt < max_retries - 1:
                     wait = backoff_secs * (2 ** attempt)
+                    print(f"[rag_pipeline] Both models rate-limited. Waiting {wait}s before retry {attempt+1}/{max_retries}")
                     time.sleep(wait)
+                    _use_fallback = False  # try primary again after backoff
                     continue
                 response_text = "I'm experiencing high traffic right now. Please send your message again in a moment. 🙏"
             elif "413" in err_str or "request too large" in err_str.lower():

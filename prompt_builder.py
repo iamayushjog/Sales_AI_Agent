@@ -1199,8 +1199,12 @@ def build_prompt(
     name          = booking_data.get("customer_name")
     if name and str(name).strip().lower() in ("not specified", "not collected", "not collected yet", "none", "unknown", "not specified yet", "not provided", "n/a", "null", "not yet specified", "unspecified", "undefined"):
         name = None
+    has_name      = bool(name)
+    has_phone     = bool(booking_data.get("phone"))
+
     name          = name or "Not collected yet"
     phone         = booking_data.get("phone")    or "Not collected yet"
+    email         = booking_data.get("email")    or "Not collected yet"
     qualification = booking_data.get("qualification") or "Not collected yet"
     
     # Extended fields
@@ -1226,8 +1230,12 @@ def build_prompt(
         _stage_objective = "Complete customer profiling — collect ONLY the missing information listed below."
         _stage_focus = "PROFILE COLLECTION MODE"
     elif lead_stage == "form_filled_no_payment":
-        _stage_objective = "Convert the customer — all profile info is collected. Focus on clarifying packages, resolving concerns, explaining benefits, and encouraging payment completion."
-        _stage_focus = "CONVERSION MODE"
+        if not has_name or not has_phone:
+            _stage_objective = "Collect the customer's Full Name and Mobile/WhatsApp Number to proceed with booking confirmation. Output the booking summary and ask the user for their name and mobile number. Do NOT mention payment options, payment links, checkout, or transaction."
+            _stage_focus = "LEAD CAPTURE MODE"
+        else:
+            _stage_objective = "Convert the customer — all profile info is collected. Focus on clarifying packages, resolving concerns, explaining benefits, and encouraging payment completion."
+            _stage_focus = "CONVERSION MODE"
     else:  # payment_confirmed
         _stage_objective = "Post-booking support and upsell — do NOT re-profile the customer. Offer relevant add-on services: puja bookings, prasadam, chadhava, abhishekam, accommodation, transportation, additional temple visits, festival services."
         _stage_focus = "UPSELL MODE"
@@ -1245,6 +1253,11 @@ def build_prompt(
 {_missing_fields_str}"""
     else:
         _missing_field_directive = ""
+
+    if lead_stage == "form_filled_no_payment" and (not has_name or not has_phone):
+        _stage_behavior_rule = "- form_filled_no_payment (Lead Capture) → All core booking details are collected, but customer's name and/or phone are still missing. Ask ONLY for their Full Name and Mobile/WhatsApp number to proceed. Do NOT mention payment, payment links, checkout, or transaction."
+    else:
+        _stage_behavior_rule = "- form_filled_no_payment → Profile is COMPLETE. Do NOT re-ask profile info. Focus on: clarifying packages, resolving concerns, explaining benefits, assisting with booking, encouraging payment completion."
 
     # Current intent label for display
     _intent_display = current_intent.replace("_", " ").title()
@@ -1294,6 +1307,7 @@ Departure City   : {booking_data.get('departure_city') or 'Not specified yet'}
 Special Req.     : {booking_data.get('special_requirements') or 'None'}
 Name             : {name}
 Phone            : {phone}
+Email            : {email}
 Lead Stage       : {lead_stage}
 Current Intent   : {current_intent}
 ── Payment Info ──────────────────────────────────────────────────
@@ -1364,7 +1378,7 @@ Stage Objective     : {_stage_objective}
 
 STAGE BEHAVIOR RULES:
 - form_not_filled      → Your PRIMARY GOAL is to collect missing profile fields. {"Ask ONLY for missing fields listed above. Do NOT ask for fields already present in CURRENT BOOKING DATA." if not _profiling_overridden else "Answer the user's question or handle the objection/unsupported temple first. Do NOT force profiling if the user is asking a question or if the temple is unsupported."}
-- form_filled_no_payment → Profile is COMPLETE. Do NOT re-ask profile info. Focus on: clarifying packages, resolving concerns, explaining benefits, assisting with booking, encouraging payment completion.
+{_stage_behavior_rule}
 - payment_confirmed    → Customer has PAID. Do NOT re-profile them. Focus ONLY on upsell/cross-sell: puja bookings, abhishekam, prasadam, chadhava, accommodation, transportation, additional temple visits, festival services.
 
 ---

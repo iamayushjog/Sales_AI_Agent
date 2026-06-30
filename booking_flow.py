@@ -27,6 +27,7 @@ def _default_session(user_id: str) -> dict:
         "qualification":        None,
         "customer_name":        None,
         "phone":                None,
+        "email":                None,
 
         # Extended fields — auto-extracted from natural conversation
         "budget":               None,   # e.g. "5000", "under 10k"
